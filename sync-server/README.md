@@ -28,6 +28,10 @@ per item).
 
 Item names: letters, digits, `.`, `-`, `_`, at most 128 characters.
 
+Code, item name, `If-Match` and, for a new space, the server key are checked before the data of a
+`PUT` is taken in; a refused upload is never kept in memory. Two uploads run at the same time,
+others wait. An upload that takes longer than 60 s is answered with `408`.
+
 ## Configuration
 
 | Variable | Default | |
