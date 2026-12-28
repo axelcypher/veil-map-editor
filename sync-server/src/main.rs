@@ -8,8 +8,8 @@
 //! Configuration by environment, see README.md.
 
 use axum::{
-    body::Bytes,
-    extract::{DefaultBodyLimit, Path, State},
+    body::{Body, Bytes, HttpBody},
+    extract::{DefaultBodyLimit, FromRequest, Path, Request, State},
     http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
@@ -19,15 +19,25 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     path::{Path as FsPath, PathBuf},
+    pin::Pin,
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::Mutex;
+use tokio::{
+    sync::{Mutex, Semaphore},
+    time::timeout,
+};
 use tower_http::cors::{Any, CorsLayer};
 
 /// a code shorter than this is refused: it is the only thing guarding the data
 const MIN_CODE: usize = 24;
 const MAX_CODE: usize = 512;
+/// uploads held in memory at the same time; with SYNC_MAX_ITEM_MB this bounds the memory needed
+const MAX_UPLOADS: usize = 2;
+/// how long the data of one upload may take; the apps give up after 20 s themselves
+const UPLOAD_TIME: Duration = Duration::from_secs(60);
+/// how long the data of a refused upload is read on (and thrown away), see `refuse`
+const REFUSED_TIME: Duration = Duration::from_secs(10);
 
 struct Config {
     data: PathBuf,
@@ -44,6 +54,7 @@ struct App {
     config: Config,
     /// one writer at a time; this is a store for a handful of devices, not a database
     write: Mutex<()>,
+    uploads: Semaphore,
 }
 
 type Shared = Arc<App>;
@@ -233,15 +244,9 @@ async fn get_item(State(app): State<Shared>, Path(name): Path<String>, headers: 
     Ok((item_headers(&meta), body).into_response())
 }
 
-/// a new revision, only if it builds on the current one
-async fn put_item(State(app): State<Shared>, Path(name): Path<String>, headers: HeaderMap, body: Bytes) -> ApiResult<Response> {
-    let space = space_dir(&app, &headers)?;
-    let name = checked_name(&name)?.to_owned();
-    let expected = expected_rev(&headers)?;
-    let content_type = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream").to_owned();
-    let _guard = app.write.lock().await;
-
-    if !tokio::fs::try_exists(&space).await? {
+/// an existing space is open to its code; a new one needs the server key and room
+async fn check_space(app: &App, space: &FsPath, headers: &HeaderMap) -> ApiResult<()> {
+    if !tokio::fs::try_exists(space).await? {
         if let Some(key) = &app.config.server_key {
             let given = headers.get("x-server-key").and_then(|v| v.to_str().ok()).map(|v| sha256(v.trim().as_bytes()));
             if !given.is_some_and(|g| same(&g, key)) {
@@ -253,6 +258,49 @@ async fn put_item(State(app): State<Shared>, Path(name): Path<String>, headers: 
             return Err(ApiError::new(StatusCode::INSUFFICIENT_STORAGE, "no room for another space"));
         }
     }
+    Ok(())
+}
+
+/// Reads the data of a refused upload without keeping it, for a short while: a connection closed
+/// in the middle of an upload would hide the answer from the client.
+async fn refuse(mut body: Body, error: ApiError) -> ApiError {
+    let _ = timeout(REFUSED_TIME, async { while let Some(Ok(_)) = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {} }).await;
+    error
+}
+
+/// a new revision, only if it builds on the current one
+async fn put_item(State(app): State<Shared>, Path(name): Path<String>, request: Request) -> Response {
+    let (parts, body) = request.into_parts();
+    // everything the headers can answer comes before the data: without a valid code (and for a new
+    // space the server key) nothing of the upload is kept in memory
+    let checked = async {
+        let space = space_dir(&app, &parts.headers)?;
+        let name = checked_name(&name)?.to_owned();
+        let expected = expected_rev(&parts.headers)?;
+        check_space(&app, &space, &parts.headers).await?;
+        Ok((space, name, expected))
+    }
+    .await;
+    let (space, name, expected) = match checked {
+        Ok(checked) => checked,
+        Err(error) => return refuse(body, error).await.into_response(),
+    };
+    let _upload = app.uploads.acquire().await.expect("never closed");
+    let headers = parts.headers.clone();
+    // the extractor applies the limit set with DefaultBodyLimit
+    let body = match timeout(UPLOAD_TIME, Bytes::from_request(Request::from_parts(parts, body), &())).await {
+        Ok(Ok(body)) => body,
+        Ok(Err(rejection)) => return rejection.into_response(),
+        Err(_) => return ApiError::new(StatusCode::REQUEST_TIMEOUT, "the upload took too long").into_response(),
+    };
+    store(app.clone(), space, name, expected, headers, body).await.into_response()
+}
+
+async fn store(app: Shared, space: PathBuf, name: String, expected: Option<u64>, headers: HeaderMap, body: Bytes) -> ApiResult<Response> {
+    let content_type = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream").to_owned();
+    let _guard = app.write.lock().await;
+    // again under the lock: another upload may have taken the last place meanwhile
+    check_space(&app, &space, &headers).await?;
 
     let item = space.join("items").join(&name);
     let current = read_meta(&item).await?;
@@ -419,7 +467,7 @@ async fn serve(config: Config) -> std::process::ExitCode {
     );
     let port = config.port;
     let max_item = config.max_item;
-    let app = Arc::new(App { config, write: Mutex::new(()) });
+    let app = Arc::new(App { config, write: Mutex::new(()), uploads: Semaphore::new(MAX_UPLOADS) });
     // the apps call from their own origins (tauri.localhost, veil.localhost …); there are no
     // cookies, the code travels in a header, so any origin may ask
     let cors = CorsLayer::new()
@@ -449,5 +497,53 @@ async fn serve(config: Config) -> std::process::ExitCode {
             eprintln!("server stopped: {e}");
             std::process::ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CODE: &str = "Bearer 0123456789abcdef01234567";
+
+    /// with no upload slot free, any answer proves that the data was not taken in first
+    fn app(slots: usize) -> Shared {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let data = std::env::temp_dir().join(format!("sync-server-test-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(data.join("spaces")).unwrap();
+        let config = Config { data, port: 0, max_item: 1024, max_space: 4096, max_spaces: 2, history: 2, server_key: Some(sha256(b"key")) };
+        Arc::new(App { config, write: Mutex::new(()), uploads: Semaphore::new(slots) })
+    }
+
+    async fn put(app: &Shared, code: Option<&str>, key: Option<&str>, rev: &str) -> StatusCode {
+        let mut request = Request::builder().method(Method::PUT).header(header::IF_MATCH, rev);
+        if let Some(code) = code {
+            request = request.header(header::AUTHORIZATION, code);
+        }
+        if let Some(key) = key {
+            request = request.header("x-server-key", key);
+        }
+        put_item(State(app.clone()), Path("item".into()), request.body(Body::from("data")).unwrap()).await.status()
+    }
+
+    #[tokio::test]
+    async fn refuses_before_the_data_is_taken_in() {
+        let app = app(0);
+        assert_eq!(put(&app, None, None, "\"0\"").await, StatusCode::UNAUTHORIZED);
+        assert_eq!(put(&app, Some("Bearer short"), Some("key"), "\"0\"").await, StatusCode::UNAUTHORIZED);
+        // any code is long enough, but the space does not exist
+        assert_eq!(put(&app, Some(CODE), None, "\"0\"").await, StatusCode::FORBIDDEN);
+        assert_eq!(put(&app, Some(CODE), Some("wrong"), "\"0\"").await, StatusCode::FORBIDDEN);
+        assert_eq!(put(&app, Some(CODE), Some("key"), "x").await, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn stores_and_detects_conflicts() {
+        let app = app(1);
+        assert_eq!(put(&app, Some(CODE), Some("key"), "\"0\"").await, StatusCode::CREATED);
+        // the space exists now: its code is enough
+        assert_eq!(put(&app, Some(CODE), None, "\"1\"").await, StatusCode::OK);
+        assert_eq!(put(&app, Some(CODE), None, "\"1\"").await, StatusCode::CONFLICT);
     }
 }
