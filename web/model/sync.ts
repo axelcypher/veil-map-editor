@@ -369,6 +369,8 @@ export function startSync() {
     const p = source.value
     const s = syncSettings.value
     const current = itemOf(p)
+    // before any return: an upload still waiting must not go out once the automatic is off
+    clearTimeout(timer)
     if (current !== item) {
       item = current
       if (exchanged?.item !== current) exchanged = null
@@ -383,7 +385,6 @@ export function startSync() {
       return
     }
     if (!s.auto) return
-    clearTimeout(timer)
     timer = window.setTimeout(() => syncNow(), PUSH_DELAY)
   })
   const poll = window.setInterval(() => {

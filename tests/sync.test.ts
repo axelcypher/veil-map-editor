@@ -85,6 +85,26 @@ test('unchanged after a restart: nothing to ask, nothing to upload', async () =>
   assert.deepEqual([g.__asked, server.puts, sync.syncStatus.value.state], [0, 0, 'idle'])
 })
 
+test('switched off while an upload waits: the old timer uploads nothing', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] })
+  g.window = Object.assign(new EventTarget(), { setTimeout: g.setTimeout, setInterval: g.setInterval })
+  const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((done) => setImmediate(done)) }
+  const sync = await start('B')
+  const stop = sync.startSync()
+  await settle()
+  g.__source.value = project('B, edited')
+  await settle()
+  sync.syncSettings.value = { ...sync.syncSettings.value, auto: false }
+  t.mock.timers.tick(5000)
+  await settle()
+  assert.deepEqual([server.puts, remote()], [0, 'B'])
+  sync.syncSettings.value = { ...sync.syncSettings.value, auto: true }
+  t.mock.timers.tick(5000)
+  await settle()
+  stop()
+  assert.equal(remote(), 'B, edited')
+})
+
 test('edited offline, server unchanged: asked once, then uploaded', async () => {
   const sync = await start('B, offline')
   await sync.syncNow()
