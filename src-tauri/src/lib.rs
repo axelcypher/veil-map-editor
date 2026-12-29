@@ -308,14 +308,35 @@ async fn project_open(app: tauri::AppHandle, path: String) -> Result<archive::Op
     .await
 }
 
+/// A path to another computer (`\\server\share`) or a device. The files a project names are looked for
+/// on this computer only; a share with a drive letter is a path like any other.
+fn is_network_path(path: &str) -> bool {
+    let path = path.trim_start().replace('/', "\\");
+    path.starts_with("\\\\") || path.starts_with("\\??\\")
+}
+
+fn check_local(path: &str) -> Result<(), String> {
+    if is_network_path(path) {
+        return Err(format!("Netzwerkpfade werden nicht geöffnet, bitte über einen Laufwerksbuchstaben verknüpfen: {path}"));
+    }
+    Ok(())
+}
+
+/// what a city plan may be, as in the page's file dialog
+fn is_plan(path: &Path) -> bool {
+    let extension = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+    ["png", "jpg", "jpeg", "webp", "svg", "pdf", "html"].contains(&extension.as_str())
+}
+
 #[tauri::command]
 fn file_exists(path: String) -> bool {
-    matches!(user_path(&path), FilePath::Path(p) if p.exists())
+    !is_network_path(&path) && matches!(user_path(&path), FilePath::Path(p) if p.exists())
 }
 
 /// lets the page load a file the user picked, by a token instead of its path
 #[tauri::command]
 fn register_file(state: State<AppState>, path: String) -> Result<String, String> {
+    check_local(&path)?;
     if !Path::new(&path).is_file() {
         return Err(format!("Datei nicht gefunden: {path}"));
     }
@@ -335,7 +356,11 @@ fn open_external(app: tauri::AppHandle, url: String) -> Result<(), String> {
 
 #[tauri::command]
 fn open_file(app: tauri::AppHandle, path: String) -> Result<(), String> {
-    if !Path::new(&path).exists() {
+    check_local(&path)?;
+    if !is_plan(Path::new(&path)) {
+        return Err(format!("Nur Bilder, PDF und HTML werden geöffnet: {path}"));
+    }
+    if !Path::new(&path).is_file() {
         return Err(format!("Datei nicht gefunden: {path}"));
     }
     app.opener().open_path(path, None::<&str>).map_err(|e| e.to_string())
@@ -440,4 +465,29 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn network_paths_are_told_apart() {
+        for path in ["\\\\server\\share\\a.png", "//server/share/a.png", "\\/server/a.png", " \\\\server\\a", "\\\\?\\UNC\\server\\a", "\\??\\UNC\\server\\a"] {
+            assert!(is_network_path(path), "{path}");
+        }
+        for path in ["C:\\Karten\\a.png", "Z:/Karten/a.png", "/home/a.png", "a.png", ""] {
+            assert!(!is_network_path(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn city_plans_are_pictures_and_documents() {
+        for path in ["C:/a/plan.PNG", "plan.jpeg", "plan.svg", "plan.pdf", "plan.html"] {
+            assert!(is_plan(Path::new(path)), "{path}");
+        }
+        for path in ["plan.exe", "plan.pdf.lnk", "plan", "plan.bat", ".png", "plan.png/x"] {
+            assert!(!is_plan(Path::new(path)), "{path}");
+        }
+    }
 }
