@@ -18,6 +18,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashSet,
     path::{Path as FsPath, PathBuf},
     pin::Pin,
     sync::Arc,
@@ -45,6 +46,7 @@ struct Config {
     max_item: usize,
     max_space: u64,
     max_spaces: usize,
+    /// so many of the newest revisions always stay
     history: usize,
     /// sha256 of SYNC_SERVER_KEY: without it, no new space can be made
     server_key: Option<[u8; 32]>,
@@ -196,17 +198,84 @@ fn write_atomic(path: &FsPath, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// the revisions (with their size) that make room once `rev` is stored: only the newest stay
-fn outdated(revs: &FsPath, rev: u64, history: usize) -> Vec<(u64, u64)> {
-    let Ok(entries) = std::fs::read_dir(revs) else { return Vec::new() };
-    let mut old: Vec<(u64, u64)> = entries
+/// an older revision on disk
+struct Old {
+    path: PathBuf,
+    size: u64,
+    time: SystemTime,
+}
+
+const HOUR: Duration = Duration::from_secs(3600);
+const DAY: Duration = Duration::from_secs(24 * 3600);
+/// this long, the last revision of each day stays
+const DAYS: u32 = 30;
+
+/// What becomes of the revisions of an item at `now`: the ones to remove, and the ones kept beyond the newest
+/// `history`. Those are the last of each hour for a day and the last of each day (UTC) for `DAYS` days.
+/// `coming` is a revision about to be stored now, it counts as the newest.
+fn sift(revs: &FsPath, coming: Option<u64>, now: SystemTime, history: usize) -> (Vec<Old>, Vec<Old>) {
+    let Ok(entries) = std::fs::read_dir(revs) else { return Default::default() };
+    let mut all: Vec<(u64, Old)> = entries
         .flatten()
-        .filter_map(|e| Some((e.file_name().to_str()?.strip_suffix(".bin")?.parse().ok()?, e.metadata().ok()?.len())))
-        .filter(|&(r, _)| r != rev)
+        .filter_map(|e| {
+            let rev = e.file_name().to_str()?.strip_suffix(".bin")?.parse().ok()?;
+            let metadata = e.metadata().ok()?;
+            Some((rev, Old { path: e.path(), size: metadata.len(), time: metadata.modified().ok()? }))
+        })
+        .filter(|&(rev, _)| Some(rev) != coming)
         .collect();
-    old.sort_unstable();
-    old.truncate((old.len() + 1).saturating_sub(history.max(1)));
-    old
+    all.sort_unstable_by_key(|&(rev, _)| std::cmp::Reverse(rev));
+
+    let part = |time: SystemTime, of: Duration| time.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() / of.as_secs();
+    let (mut hours, mut days) = (HashSet::new(), HashSet::new());
+    if coming.is_some() {
+        hours.insert(part(now, HOUR));
+        days.insert(part(now, DAY));
+    }
+    let newest = history.max(1) - usize::from(coming.is_some());
+    let (mut outdated, mut extra) = (Vec::new(), Vec::new());
+    for (i, (_, old)) in all.into_iter().enumerate() {
+        let age = now.duration_since(old.time).unwrap_or_default();
+        let (hour, day) = (part(old.time, HOUR), part(old.time, DAY));
+        if i < newest {
+            hours.insert(hour);
+            days.insert(day);
+        } else if age < DAY && hours.insert(hour) {
+            days.insert(day);
+            extra.push(old);
+        } else if age >= DAY && age < DAY * DAYS && days.insert(day) {
+            extra.push(old);
+        } else {
+            outdated.push(old);
+        }
+    }
+    (outdated, extra)
+}
+
+/// What to remove so that `size` more bytes fit once `rev` of `item` is stored. When the space is full, the oldest
+/// revisions kept beyond the newest ones go first, whichever item they belong to. None if that is not enough.
+fn make_room(space: &FsPath, item: &FsPath, rev: u64, size: u64, config: &Config) -> Option<Vec<PathBuf>> {
+    let now = SystemTime::now();
+    let (outdated, mut extra) = sift(&item.join("revs"), Some(rev), now, config.history);
+    let mut used = dir_size(space).saturating_sub(outdated.iter().map(|o| o.size).sum()) + size;
+    let mut remove: Vec<PathBuf> = outdated.into_iter().map(|o| o.path).collect();
+    if used > config.max_space {
+        let items = std::fs::read_dir(space.join("items")).into_iter().flatten().flatten().map(|e| e.path());
+        for other in items.filter(|other| other != item) {
+            // an item nobody has written to for long may still have some that are due anyway
+            let (outdated, more) = sift(&other.join("revs"), None, now, config.history);
+            extra.extend(outdated.into_iter().chain(more));
+        }
+        extra.sort_unstable_by_key(|o| o.time);
+        for old in extra {
+            if used <= config.max_space {
+                break;
+            }
+            used = used.saturating_sub(old.size);
+            remove.push(old.path);
+        }
+    }
+    (used <= config.max_space).then_some(remove)
 }
 
 fn dir_size(path: &FsPath) -> u64 {
@@ -350,19 +419,14 @@ async fn store(app: Shared, space: PathBuf, name: String, expected: Option<u64>,
         }
     }
 
-    let history = app.config.history;
     let rev = current_rev + 1;
-    let (space_for_size, revs) = (space.clone(), item.join("revs"));
-    // what this upload pushes out of the history does not count: it is removed right after
-    let used = tokio::task::spawn_blocking(move || {
-        let freed: u64 = outdated(&revs, rev, history).iter().map(|&(_, size)| size).sum();
-        dir_size(&space_for_size).saturating_sub(freed)
-    })
-    .await
-    .unwrap_or(0);
-    if used + body.len() as u64 > app.config.max_space {
+    let (app_for_room, space_for_room, item_for_room, size) = (app.clone(), space.clone(), item.clone(), body.len() as u64);
+    let room = tokio::task::spawn_blocking(move || make_room(&space_for_room, &item_for_room, rev, size, &app_for_room.config))
+        .await
+        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "write failed"))?;
+    let Some(remove) = room else {
         return Err(ApiError::new(StatusCode::INSUFFICIENT_STORAGE, "the space is full; delete items or raise SYNC_MAX_SPACE_MB"));
-    }
+    };
 
     let meta = Meta { rev, size: body.len() as u64, sha256: hex::encode(sha256(&body)), updated: now_ms(), content_type };
     let saved = meta.clone();
@@ -378,8 +442,8 @@ async fn store(app: Shared, space: PathBuf, name: String, expected: Option<u64>,
             // the folders made for it: items, the space, spaces
             item.ancestors().skip(1).take(3).for_each(sync_dir);
         }
-        for (old, _) in outdated(&revs, saved.rev, history) {
-            let _ = std::fs::remove_file(revs.join(format!("{old}.bin")));
+        for old in remove {
+            let _ = std::fs::remove_file(old);
         }
         Ok(())
     })
@@ -609,6 +673,75 @@ mod tests {
         assert_eq!(save(&app, "b", 0, 1500).await, StatusCode::INSUFFICIENT_STORAGE);
         let revs = app.config.data.join("spaces/test/items/a/revs");
         assert!(!revs.join("1.bin").exists() && revs.join("2.bin").exists() && revs.join("3.bin").exists());
+    }
+
+    /// makes a stored revision look older
+    fn age(app: &Shared, name: &str, rev: u64, time: SystemTime) {
+        let path = app.config.data.join(format!("spaces/test/items/{name}/revs/{rev}.bin"));
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+    }
+
+    fn kept(app: &Shared, name: &str) -> Vec<u64> {
+        let revs = app.config.data.join(format!("spaces/test/items/{name}/revs"));
+        let names = std::fs::read_dir(revs).unwrap().flatten().map(|e| e.file_name().into_string().unwrap());
+        let mut revs: Vec<u64> = names.map(|n| n.strip_suffix(".bin").unwrap().parse().unwrap()).collect();
+        revs.sort_unstable();
+        revs
+    }
+
+    #[test]
+    fn older_revisions_thin_out() {
+        let dir = std::env::temp_dir().join(format!("sync-server-sift-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // noon, so that hours and days are easy to count
+        let now = UNIX_EPOCH + DAY * 20_000 + HOUR * 12;
+        let minutes = |m: u64| Duration::from_secs(m * 60);
+        // the age of revisions 1 to 11
+        let ages = [
+            DAY * 31,                      // too old
+            DAY * 3 + HOUR * 2,            // not the last of its day
+            DAY * 3 + HOUR,
+            DAY * 2,
+            HOUR * 20 + minutes(20),       // yesterday, not the last of its hour
+            HOUR * 20 + minutes(10),
+            HOUR * 5 + minutes(30),
+            minutes(50),                   // the same hour as the next, which is among the newest
+            minutes(40),
+            minutes(20),
+            minutes(10),
+        ];
+        for (rev, age) in (1..).zip(ages) {
+            let path = dir.join(format!("{rev}.bin"));
+            std::fs::write(&path, "x").unwrap();
+            std::fs::File::options().write(true).open(path).unwrap().set_modified(now - age).unwrap();
+        }
+        let names = |old: Vec<Old>| old.iter().map(|o| o.path.file_stem().unwrap().to_str().unwrap().parse().unwrap()).collect::<Vec<u64>>();
+        let (outdated, extra) = sift(&dir, Some(12), now, 4);
+        assert_eq!((names(outdated), names(extra)), (vec![8, 5, 2, 1], vec![7, 6, 4, 3]));
+        // nothing new comes: one more of the newest
+        let (outdated, _) = sift(&dir, None, now, 4);
+        assert_eq!(names(outdated), [5, 2, 1]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_full_space_gives_up_the_oldest_beyond_the_newest() {
+        // room for 4096 bytes, two revisions kept in any case
+        let app = app(1);
+        let now = SystemTime::now();
+        for (name, days) in [("a", 5), ("b", 9)] {
+            assert_eq!(save(&app, name, 0, 600).await, StatusCode::CREATED);
+            age(&app, name, 1, now - DAY * days);
+            assert_eq!(save(&app, name, 1, 600).await, StatusCode::OK);
+            assert_eq!(save(&app, name, 2, 600).await, StatusCode::OK);
+        }
+        assert_eq!((kept(&app, "a"), kept(&app, "b")), (vec![1, 2, 3], vec![1, 2, 3]));
+        // the oldest is one of the other item
+        assert_eq!(save(&app, "c", 0, 600).await, StatusCode::CREATED);
+        assert_eq!((kept(&app, "a"), kept(&app, "b")), (vec![1, 2, 3], vec![2, 3]));
+        // giving up all of them would not be enough, so nothing goes
+        assert_eq!(save(&app, "d", 0, 1200).await, StatusCode::INSUFFICIENT_STORAGE);
+        assert_eq!(kept(&app, "a"), [1, 2, 3]);
     }
 
     #[tokio::test]

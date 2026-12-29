@@ -1,6 +1,6 @@
 [package]
 name = "sync-server"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "A small store that keeps data per secret code; the apps decide what it means"
 license = "MIT"
