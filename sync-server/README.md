@@ -10,7 +10,8 @@ per item).
   stores only a hash of the code as folder name.
 - **No silent overwrites:** every write names the revision it builds on (`If-Match`). If the item
   moved on in the meantime, the answer is `409` with the current revision, and the app decides.
-- **History:** the last `SYNC_HISTORY` revisions of each item are kept.
+- **History:** the last `SYNC_HISTORY` revisions of each item are kept. Beyond them, the last one of each hour stays
+  for a day and the last one of each day (UTC) for 30 days.
 - **Storage:** plain files in `/data`, each written to a temporary file, flushed and renamed, so a
   crash never leaves half an item.
 
@@ -32,8 +33,9 @@ Code, item name, `If-Match` and, for a new space, the server key are checked bef
 `PUT` is taken in; a refused upload is never kept in memory. Two uploads run at the same time,
 others wait. An upload that takes longer than 60 s is answered with `408`.
 
-A full space answers `507`. The oldest revision of the item, which the upload pushes out of the
-history anyway, does not count against the limit.
+When a space is full, the oldest revisions kept beyond the last `SYNC_HISTORY` go first, whichever item they belong
+to. Only if that is not enough, the answer is `507` and nothing is removed. What the upload pushes out of the history
+does not count against the limit.
 
 After `/data` was put back to an older backup, numbers are given out a second time. A client that
 remembers the `X-Sha256` of its last exchange can tell such states apart.
@@ -46,7 +48,7 @@ remembers the `X-Sha256` of its last exchange can tell such states apart.
 | `SYNC_MAX_ITEM_MB` | 64 | largest single upload |
 | `SYNC_MAX_SPACE_MB` | 1024 | per space, history included |
 | `SYNC_MAX_SPACES` | 100 | |
-| `SYNC_HISTORY` | 20 | revisions kept per item |
+| `SYNC_HISTORY` | 20 | newest revisions always kept per item |
 | `SYNC_PORT` | 8080 | |
 | `SYNC_DATA` | `/data` | |
 

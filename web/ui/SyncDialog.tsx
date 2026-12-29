@@ -104,7 +104,7 @@ function OldStates({ item, rev }: { item: string; rev?: number }) {
     )
   return (
     <>
-      <p class="hint">Ältere Stände auf dem Server. Der Server hebt nur die letzten Uploads auf, bei laufender Arbeit oft nur die der letzten Minuten.</p>
+      <p class="hint">Ältere Stände auf dem Server. Er hebt die letzten 20 auf, dazu einen je Stunde für einen Tag und einen je Tag für 30 Tage. Wird der Platz knapp, fallen die ältesten weg.</p>
       {error && <p class="warn-text">{error}</p>}
       {states.length < 2 && <p class="empty">Noch keine älteren Stände.</p>}
       <ul class="remote-items">
