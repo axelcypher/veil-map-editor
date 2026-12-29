@@ -20,7 +20,7 @@ per item).
 |---|---|
 | `GET /health` | `ok` (no code needed) |
 | `GET /v1/items` | all items of the space: `name`, `rev`, `size`, `sha256`, `updated` (ms), `content_type` |
-| `GET /v1/items/{name}` | current data; `ETag`/`X-Revision` carry the revision. With `If-None-Match: "<rev>"` → `304` if unchanged |
+| `GET /v1/items/{name}` | current data; `ETag`/`X-Revision` carry the revision, `X-Sha256` the checksum of the data. With `If-None-Match: "<rev>"` → `304` if unchanged |
 | `PUT /v1/items/{name}` | new revision. `If-Match: "<rev>"` (`"0"` for a new item, `*` to overwrite). `201`/`200` with the new meta, `409` if outdated |
 | `DELETE /v1/items/{name}` | removes item and history (`If-Match` as above) |
 | `GET /v1/items/{name}/history` | kept revisions, newest first |
@@ -31,6 +31,12 @@ Item names: letters, digits, `.`, `-`, `_`, at most 128 characters.
 Code, item name, `If-Match` and, for a new space, the server key are checked before the data of a
 `PUT` is taken in; a refused upload is never kept in memory. Two uploads run at the same time,
 others wait. An upload that takes longer than 60 s is answered with `408`.
+
+A full space answers `507`. The oldest revision of the item, which the upload pushes out of the
+history anyway, does not count against the limit.
+
+After `/data` was put back to an older backup, numbers are given out a second time. A client that
+remembers the `X-Sha256` of its last exchange can tell such states apart.
 
 ## Configuration
 
@@ -49,23 +55,16 @@ above cap what that can cost.
 
 ## Deploy
 
-Use the image from GitHub Container Registry (GHCR):
-`ghcr.io/axelcypher/sync-server:latest`, or pin a build with the `sha-<commit>` tag.
-Paths below are relative to `sync-server/`.
+The image is on the GitHub Container Registry (GHCR): `ghcr.io/axelcypher/sync-server`. Pin a
+build with its `sha-<commit>` tag; `latest` moves with every change.
 
-1. Use `deploy/compose.yaml` and `deploy/prod.env` as templates for your deployment,
-   keeping both files together. Set `SYNC_IMAGE_VERSION` to the desired image tag,
-   `SYNC_HOST` to your public hostname, and optionally `SYNC_SERVER_KEY` to restrict
-   creation of new spaces. Supply `prod.env` as the Compose interpolation environment
-   as well as the service's environment file.
-2. Adapt the templates to your infrastructure. The supplied Compose file contains
-   Traefik-specific routing, TLS resolver settings and other deployment labels;
-   replace or remove these as appropriate for your reverse proxy. It also expects
-   an existing external network named `proxy`; create that network or adjust the
-   network configuration so your proxy can reach the service.
-3. Pull the image and start the service with Docker Compose. Keep the `sync_data`
-   volume mounted at `/data` for persistent storage. The template sets `SYNC_DATA`
-   to `/data` and `SYNC_PORT` to `8080`.
+1. Copy `deploy/compose.yaml` and `deploy/prod.env`. They are a general example, not a running
+   stack. In `prod.env` set `SYNC_IMAGE_VERSION` to a `sha-<commit>` tag, `SYNC_HOST` to your
+   public hostname, and optionally `SYNC_SERVER_KEY` to restrict creation of new spaces.
+2. Adapt the Traefik labels and the external network `proxy` to your reverse proxy.
+3. Start it with `docker compose --env-file prod.env up -d`. Keep the `sync_data` volume mounted
+   at `/data`. An existing installation keeps its own stack and volume names; other names would
+   start with an empty volume. Keep `mem_limit` well above twice `SYNC_MAX_ITEM_MB`.
 4. Run behind any reverse proxy that terminates TLS with a valid certificate for
    your public hostname and forwards requests to the service over HTTP on port
    `8080`. The template publishes no host port; a proxy outside the container

@@ -2,7 +2,7 @@
 import { useEffect, useState } from 'preact/hooks'
 import { confirmDialog } from '../model/actions'
 import { dirty, project } from '../model/store'
-import { DEFAULT_SYNC_URL, configured, deleteRemote, linkProject, listRemote, newCode, openRemote, syncNow, syncSettings, syncStatus, testConnection, unlinkProject, type RemoteItem, type SyncSettings } from '../model/sync'
+import { DEFAULT_SYNC_URL, configured, deleteRemote, linkProject, listOldStates, listRemote, newCode, openOldState, openRemote, syncNow, syncSettings, syncStatus, testConnection, unlinkProject, uploadAgain, type OldState, type RemoteItem, type SyncSettings } from '../model/sync'
 import { formatInt } from '../model/geo'
 import { isViewItem, setViewShare, viewItemOf, viewShare, viewShareStatus } from '../model/viewshare'
 import { Check, Field, Modal, Section } from './components'
@@ -16,6 +16,10 @@ function Connection() {
   const [draft, setDraft] = useState<SyncSettings>(s)
   const [report, setReport] = useState('')
   const [showCode, setShowCode] = useState(false)
+  // dropped from the settings after the first upload: then it must not come back with "Übernehmen"
+  useEffect(() => {
+    if (!s.serverKey) setDraft(d => ({ ...d, serverKey: '' }))
+  }, [s.serverKey])
   const changed = JSON.stringify(draft) !== JSON.stringify(s)
   const set = (patch: Partial<SyncSettings>) => setDraft({ ...draft, ...patch })
   const copy = async () => {
@@ -54,7 +58,7 @@ function Connection() {
           </button>
         </span>
       </Field>
-      <Field label="Server-Schlüssel" hint="Nur nötig, wenn der Server ihn verlangt – und nur einmal, beim Anlegen des Bereichs.">
+      <Field label="Server-Schlüssel" hint="Nur nötig, wenn der Server ihn verlangt – und nur einmal, beim Anlegen des Bereichs. Nach dem ersten Upload wird er hier entfernt.">
         <input type="password" value={draft.serverKey} placeholder="optional" onInput={e => set({ serverKey: (e.target as HTMLInputElement).value })} autoComplete="off" />
       </Field>
       <Check checked={draft.auto} onChange={auto => set({ auto })} label="Automatisch synchronisieren (Änderungen hochladen, neue Stände holen)" />
@@ -74,6 +78,55 @@ function Connection() {
         {report && <span class="muted">{report}</span>}
       </div>
     </Section>
+  )
+}
+
+/** the states the server still has of the open project */
+function OldStates({ item, rev }: { item: string; rev?: number }) {
+  const [states, setStates] = useState<OldState[] | null>(null)
+  const [error, setError] = useState('')
+  const load = () => {
+    setError('')
+    listOldStates(item)
+      .then(setStates)
+      .catch(e => setError(e instanceof Error ? e.message : String(e)))
+  }
+  // once shown, the list follows each new revision
+  useEffect(() => {
+    if (states) load()
+  }, [rev])
+  if (!states)
+    return (
+      <>
+        <button onClick={load}>Ältere Stände …</button>
+        {error && <p class="warn-text">{error}</p>}
+      </>
+    )
+  return (
+    <>
+      <p class="hint">Ältere Stände auf dem Server. Der Server hebt nur die letzten Uploads auf, bei laufender Arbeit oft nur die der letzten Minuten.</p>
+      {error && <p class="warn-text">{error}</p>}
+      {states.length < 2 && <p class="empty">Noch keine älteren Stände.</p>}
+      <ul class="remote-items">
+        {states.slice(1).map(state => (
+          <li key={state.rev}>
+            <span class="remote-name">Revision {state.rev}</span>
+            <span class="muted">
+              {size(state.size)} · {when(state.updated)}
+            </span>
+            <button
+              class="small"
+              onClick={async () => {
+                const text = `Das offene Projekt durch den Stand vom ${when(state.updated)} (Revision ${state.rev}) ersetzen? Rückgängig holt den jetzigen Stand zurück. Beim nächsten Abgleich gilt der geöffnete Stand auch für die anderen Geräte.`
+                if (await confirmDialog(text, { title: 'Älterer Stand', yes: 'Öffnen' })) await openOldState(item, state.rev)
+              }}
+            >
+              Öffnen
+            </button>
+          </li>
+        ))}
+      </ul>
+    </>
   )
 }
 
@@ -118,10 +171,16 @@ function ThisProject() {
         wird, entscheidet das Overlay.
       </p>
       {viewShare.value[p.sync.item] && viewShareStatus.value && <p class={viewShareStatus.value.error ? 'warn-text' : 'muted'}>{viewShareStatus.value.text}</p>}
+      {status.missing && <p class="hint">Es wurde dort gelöscht oder liegt in einem anderen Bereich. Von selbst wird es nicht wieder angelegt.</p>}
       <div class="list-actions">
         <button disabled={!ready} onClick={() => syncNow()}>
           Jetzt synchronisieren
         </button>
+        {status.missing && (
+          <button disabled={!ready} onClick={() => uploadAgain()}>
+            Neu hochladen
+          </button>
+        )}
         <button
           onClick={async () => {
             if (await confirmDialog('Die Verknüpfung lösen? Das Projekt bleibt auf dem Server und hier erhalten, wird aber nicht mehr abgeglichen.', { yes: 'Lösen' })) unlinkProject()
@@ -130,6 +189,7 @@ function ThisProject() {
           Verknüpfung lösen
         </button>
       </div>
+      {ready && !status.missing && <OldStates key={p.sync.item} item={p.sync.item} rev={status.rev} />}
     </Section>
   )
 }
