@@ -52,8 +52,9 @@ struct Config {
 
 struct App {
     config: Config,
-    /// one writer at a time; this is a store for a handful of devices, not a database
-    write: Mutex<()>,
+    /// one writer at a time; this is a store for a handful of devices, not a database. Held by the
+    /// disk work itself, not by the request: that one ends early when the client hangs up
+    write: Arc<Mutex<()>>,
     uploads: Semaphore,
 }
 
@@ -169,6 +170,17 @@ async fn read_meta(item: &FsPath) -> ApiResult<Option<Meta>> {
     }
 }
 
+/// Makes new and renamed entries of a folder survive a power cut. Best effort: the data is in place
+/// already, and not every file system can do it.
+fn sync_dir(path: &FsPath) {
+    #[cfg(unix)]
+    if let Err(e) = std::fs::File::open(path).and_then(|dir| dir.sync_all()) {
+        eprintln!("cannot flush the folder: {e}");
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
 /// written beside the target, flushed to the disk, then renamed over it
 fn write_atomic(path: &FsPath, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
@@ -177,7 +189,24 @@ fn write_atomic(path: &FsPath, bytes: &[u8]) -> std::io::Result<()> {
     file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
-    std::fs::rename(&temp, path)
+    std::fs::rename(&temp, path)?;
+    if let Some(dir) = path.parent() {
+        sync_dir(dir);
+    }
+    Ok(())
+}
+
+/// the revisions (with their size) that make room once `rev` is stored: only the newest stay
+fn outdated(revs: &FsPath, rev: u64, history: usize) -> Vec<(u64, u64)> {
+    let Ok(entries) = std::fs::read_dir(revs) else { return Vec::new() };
+    let mut old: Vec<(u64, u64)> = entries
+        .flatten()
+        .filter_map(|e| Some((e.file_name().to_str()?.strip_suffix(".bin")?.parse().ok()?, e.metadata().ok()?.len())))
+        .filter(|&(r, _)| r != rev)
+        .collect();
+    old.sort_unstable();
+    old.truncate((old.len() + 1).saturating_sub(history.max(1)));
+    old
 }
 
 fn dir_size(path: &FsPath) -> u64 {
@@ -196,6 +225,10 @@ fn item_headers(meta: &Meta) -> HeaderMap {
     headers.insert(header::ETAG, etag(meta.rev));
     headers.insert("x-revision", HeaderValue::from(meta.rev));
     headers.insert("x-updated", HeaderValue::from(meta.updated));
+    // tells states apart that share a number, after the data was put back to an older backup
+    if let Ok(v) = HeaderValue::from_str(&meta.sha256) {
+        headers.insert("x-sha256", v);
+    }
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     if let Ok(v) = HeaderValue::from_str(&meta.content_type) {
         headers.insert(header::CONTENT_TYPE, v);
@@ -298,7 +331,7 @@ async fn put_item(State(app): State<Shared>, Path(name): Path<String>, request: 
 
 async fn store(app: Shared, space: PathBuf, name: String, expected: Option<u64>, headers: HeaderMap, body: Bytes) -> ApiResult<Response> {
     let content_type = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream").to_owned();
-    let _guard = app.write.lock().await;
+    let guard = app.write.clone().lock_owned().await;
     // again under the lock: another upload may have taken the last place meanwhile
     check_space(&app, &space, &headers).await?;
 
@@ -317,30 +350,36 @@ async fn store(app: Shared, space: PathBuf, name: String, expected: Option<u64>,
         }
     }
 
-    let space_for_size = space.clone();
-    let used = tokio::task::spawn_blocking(move || dir_size(&space_for_size)).await.unwrap_or(0);
+    let history = app.config.history;
+    let rev = current_rev + 1;
+    let (space_for_size, revs) = (space.clone(), item.join("revs"));
+    // what this upload pushes out of the history does not count: it is removed right after
+    let used = tokio::task::spawn_blocking(move || {
+        let freed: u64 = outdated(&revs, rev, history).iter().map(|&(_, size)| size).sum();
+        dir_size(&space_for_size).saturating_sub(freed)
+    })
+    .await
+    .unwrap_or(0);
     if used + body.len() as u64 > app.config.max_space {
         return Err(ApiError::new(StatusCode::INSUFFICIENT_STORAGE, "the space is full; delete items or raise SYNC_MAX_SPACE_MB"));
     }
 
-    let meta = Meta { rev: current_rev + 1, size: body.len() as u64, sha256: hex::encode(sha256(&body)), updated: now_ms(), content_type };
-    let history = app.config.history;
+    let meta = Meta { rev, size: body.len() as u64, sha256: hex::encode(sha256(&body)), updated: now_ms(), content_type };
     let saved = meta.clone();
+    let new_item = current.is_none();
     tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        let _guard = guard;
         let revs = item.join("revs");
         std::fs::create_dir_all(&revs)?;
         write_atomic(&revs.join(format!("{}.bin", saved.rev)), &body)?;
         // the meta file is what makes the new revision current
         write_atomic(&item.join("meta.json"), &serde_json::to_vec(&saved).map_err(|e| std::io::Error::other(e.to_string()))?)?;
-        // only the newest revisions stay
-        let mut old: Vec<u64> = std::fs::read_dir(&revs)?
-            .flatten()
-            .filter_map(|e| e.file_name().to_str()?.strip_suffix(".bin")?.parse().ok())
-            .collect();
-        old.sort_unstable();
-        let excess = old.len().saturating_sub(history.max(1));
-        for rev in &old[..excess] {
-            let _ = std::fs::remove_file(revs.join(format!("{rev}.bin")));
+        if new_item {
+            // the folders made for it: items, the space, spaces
+            item.ancestors().skip(1).take(3).for_each(sync_dir);
+        }
+        for (old, _) in outdated(&revs, saved.rev, history) {
+            let _ = std::fs::remove_file(revs.join(format!("{old}.bin")));
         }
         Ok(())
     })
@@ -355,12 +394,17 @@ async fn store(app: Shared, space: PathBuf, name: String, expected: Option<u64>,
 async fn delete_item(State(app): State<Shared>, Path(name): Path<String>, headers: HeaderMap) -> ApiResult<StatusCode> {
     let item = space_dir(&app, &headers)?.join("items").join(checked_name(&name)?);
     let expected = expected_rev(&headers)?;
-    let _guard = app.write.lock().await;
+    let guard = app.write.clone().lock_owned().await;
     let meta = read_meta(&item).await?.ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such item"))?;
     if expected.is_some_and(|e| e != meta.rev) {
         return Err(ApiError(StatusCode::CONFLICT, serde_json::json!({ "error": "conflict: the item changed since", "rev": meta.rev })));
     }
-    tokio::fs::remove_dir_all(&item).await?;
+    tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        std::fs::remove_dir_all(&item)
+    })
+    .await
+    .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "delete failed"))??;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -467,14 +511,14 @@ async fn serve(config: Config) -> std::process::ExitCode {
     );
     let port = config.port;
     let max_item = config.max_item;
-    let app = Arc::new(App { config, write: Mutex::new(()), uploads: Semaphore::new(MAX_UPLOADS) });
+    let app = Arc::new(App { config, write: Arc::default(), uploads: Semaphore::new(MAX_UPLOADS) });
     // the apps call from their own origins (tauri.localhost, veil.localhost …); there are no
     // cookies, the code travels in a header, so any origin may ask
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods([Method::GET, Method::HEAD, Method::PUT, Method::DELETE, Method::OPTIONS])
         .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::IF_MATCH, header::IF_NONE_MATCH, "x-server-key".parse().unwrap()])
-        .expose_headers([header::ETAG, "x-revision".parse().unwrap(), "x-updated".parse().unwrap()]);
+        .expose_headers([header::ETAG, "x-revision".parse().unwrap(), "x-updated".parse().unwrap(), "x-sha256".parse().unwrap()]);
     let router = Router::new()
         .route("/health", get(health))
         .route("/v1/items", get(list))
@@ -513,7 +557,7 @@ mod tests {
         let data = std::env::temp_dir().join(format!("sync-server-test-{}-{n}", std::process::id()));
         std::fs::create_dir_all(data.join("spaces")).unwrap();
         let config = Config { data, port: 0, max_item: 1024, max_space: 4096, max_spaces: 2, history: 2, server_key: Some(sha256(b"key")) };
-        Arc::new(App { config, write: Mutex::new(()), uploads: Semaphore::new(slots) })
+        Arc::new(App { config, write: Arc::default(), uploads: Semaphore::new(slots) })
     }
 
     async fn put(app: &Shared, code: Option<&str>, key: Option<&str>, rev: &str) -> StatusCode {
@@ -545,5 +589,51 @@ mod tests {
         // the space exists now: its code is enough
         assert_eq!(put(&app, Some(CODE), None, "\"1\"").await, StatusCode::OK);
         assert_eq!(put(&app, Some(CODE), None, "\"1\"").await, StatusCode::CONFLICT);
+    }
+
+    async fn save(app: &Shared, name: &str, expected: u64, size: usize) -> StatusCode {
+        let headers = HeaderMap::from_iter([(header::HeaderName::from_static("x-server-key"), HeaderValue::from_static("key"))]);
+        let space = app.config.data.join("spaces").join("test");
+        store(app.clone(), space, name.into(), Some(expected), headers, Bytes::from(vec![b'x'; size])).await.into_response().status()
+    }
+
+    #[tokio::test]
+    async fn a_full_space_counts_what_the_upload_replaces() {
+        // room for 4096 bytes, two revisions kept
+        let app = app(1);
+        assert_eq!(save(&app, "a", 0, 1500).await, StatusCode::CREATED);
+        assert_eq!(save(&app, "a", 1, 1500).await, StatusCode::OK);
+        // the third takes the place of the first
+        assert_eq!(save(&app, "a", 2, 1500).await, StatusCode::OK);
+        // another item replaces nothing, and nothing kept is given up for it
+        assert_eq!(save(&app, "b", 0, 1500).await, StatusCode::INSUFFICIENT_STORAGE);
+        let revs = app.config.data.join("spaces/test/items/a/revs");
+        assert!(!revs.join("1.bin").exists() && revs.join("2.bin").exists() && revs.join("3.bin").exists());
+    }
+
+    #[tokio::test]
+    async fn a_dropped_upload_keeps_the_lock_until_it_is_written() {
+        let mut app = app(1);
+        Arc::get_mut(&mut app).unwrap().config.max_space = 1 << 30;
+        let revs = app.config.data.join("spaces/test/items/a/revs");
+        let task = tokio::spawn({
+            let app = app.clone();
+            async move { save(&app, "a", 0, 64 << 20).await }
+        });
+        // the client hangs up while the data is being written
+        while !revs.exists() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let _guard = app.write.lock().await;
+        assert!(revs.with_file_name("meta.json").exists());
+        std::fs::remove_dir_all(&app.config.data).unwrap();
+    }
+
+    #[test]
+    fn the_answer_names_the_content() {
+        let meta = Meta { rev: 3, size: 1, sha256: "ab".into(), updated: 0, content_type: "application/json".into() };
+        assert_eq!(item_headers(&meta)["x-sha256"], "ab");
     }
 }

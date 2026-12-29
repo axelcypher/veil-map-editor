@@ -20,7 +20,7 @@ per item).
 |---|---|
 | `GET /health` | `ok` (no code needed) |
 | `GET /v1/items` | all items of the space: `name`, `rev`, `size`, `sha256`, `updated` (ms), `content_type` |
-| `GET /v1/items/{name}` | current data; `ETag`/`X-Revision` carry the revision. With `If-None-Match: "<rev>"` → `304` if unchanged |
+| `GET /v1/items/{name}` | current data; `ETag`/`X-Revision` carry the revision, `X-Sha256` the checksum of the data. With `If-None-Match: "<rev>"` → `304` if unchanged |
 | `PUT /v1/items/{name}` | new revision. `If-Match: "<rev>"` (`"0"` for a new item, `*` to overwrite). `201`/`200` with the new meta, `409` if outdated |
 | `DELETE /v1/items/{name}` | removes item and history (`If-Match` as above) |
 | `GET /v1/items/{name}/history` | kept revisions, newest first |
@@ -31,6 +31,12 @@ Item names: letters, digits, `.`, `-`, `_`, at most 128 characters.
 Code, item name, `If-Match` and, for a new space, the server key are checked before the data of a
 `PUT` is taken in; a refused upload is never kept in memory. Two uploads run at the same time,
 others wait. An upload that takes longer than 60 s is answered with `408`.
+
+A full space answers `507`. The oldest revision of the item, which the upload pushes out of the
+history anyway, does not count against the limit.
+
+After `/data` was put back to an older backup, numbers are given out a second time. A client that
+remembers the `X-Sha256` of its last exchange can tell such states apart.
 
 ## Configuration
 
