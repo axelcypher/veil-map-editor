@@ -27,6 +27,11 @@ export function mark(marks: Marks, item: string, json: string) {
   marks[item] = [...(marks[item] ?? []).filter(m => m !== print), print].slice(-KEEP)
 }
 
+/** `json` counts as new again, unless it is the state of the revision last exchanged */
+export function unmark(marks: Marks, item: string, json: string) {
+  if (marks[item] && !isLatest(marks, item, json)) marks[item] = marks[item].filter(m => m !== fingerprint(json))
+}
+
 /** exactly the state of the revision last exchanged */
 export const isLatest = (marks: Marks, item: string, json: string) => marks[item]?.at(-1) === fingerprint(json)
 

@@ -5,7 +5,7 @@ import { effect, signal } from '@preact/signals'
 import { adoptProject, CLOUD_RECENT, confirmDialog, forgetRecent, reloadChangedRasters, rememberRecent } from './actions'
 import { parseProject, serializeProject } from './project'
 import { commitSource, notify, patchSource, source } from './store'
-import { isLatest, mark, wasExchanged, type Marks } from './syncmarks'
+import { isLatest, mark, unmark, wasExchanged, type Marks } from './syncmarks'
 import type { Project } from './types'
 
 export interface SyncSettings {
@@ -13,7 +13,7 @@ export interface SyncSettings {
   url: string
   /** the secret that opens the space; the same on every device */
   code: string
-  /** only needed once, when the space is made, if the server asks for it */
+  /** only needed once, when the space is made, if the server asks for it; dropped after that */
   serverKey: string
   /** upload changes and fetch new ones by itself */
   auto: boolean
@@ -31,6 +31,7 @@ export type SyncState = 'off' | 'idle' | 'busy' | 'offline' | 'conflict' | 'erro
 const SETTINGS_KEY = 'veil.sync'
 const REVS_KEY = 'veil.sync.revs'
 const MARKS_KEY = 'veil.sync.marks'
+const SHAS_KEY = 'veil.sync.shas'
 const PUSH_DELAY = 2000
 const POLL_EVERY = 20_000
 
@@ -61,7 +62,7 @@ function readSettings(): SyncSettings {
 export const syncSettings = signal<SyncSettings>(readSettings())
 syncSettings.subscribe(value => writeJson(SETTINGS_KEY, value))
 
-export const syncStatus = signal<{ state: SyncState; text: string; rev?: number; at?: number }>({ state: 'off', text: 'Nicht verbunden' })
+export const syncStatus = signal<{ state: SyncState; text: string; rev?: number; at?: number; /** the item is gone from the server */ missing?: boolean }>({ state: 'off', text: 'Nicht verbunden' })
 
 /** the project name of each item, for the recent list (the item name is only a slug) */
 const NAMES_KEY = 'veil.sync.names'
@@ -76,12 +77,28 @@ function remember(item: string, name: string) {
 const revs: Record<string, number> = readJson(REVS_KEY, {})
 /** fingerprints of the states exchanged; the last one belongs to the revision in `revs` */
 const marks: Marks = readJson(MARKS_KEY, {})
-/** `json` is the state (syncJson) the server holds at `rev` */
-const setExchanged = (item: string, rev: number, json: string) => {
+/**
+ * The server's checksum of the revision in `revs`: a server put back to an older backup gives the
+ * same numbers out again for other content. Older servers do not name it with a read, then only the number counts.
+ */
+const shas: Record<string, string> = readJson(SHAS_KEY, {})
+const setSha = (item: string, sha: string | null | undefined) => {
+  if (sha) shas[item] = sha
+  else delete shas[item]
+  writeJson(SHAS_KEY, shas)
+}
+const shaOf = (response: Response) => response.headers.get('x-sha256')
+/** remembers that the server holds the state `json` (syncJson) at `rev` */
+const record = (item: string, rev: number, json: string, sha?: string | null) => {
   revs[item] = rev
   mark(marks, item, json)
   writeJson(REVS_KEY, revs)
   writeJson(MARKS_KEY, marks)
+  setSha(item, sha)
+}
+/** the same for the open project, which is compared with the server by that */
+const setExchanged = (item: string, rev: number, json: string, sha?: string | null) => {
+  record(item, rev, json, sha)
   exchanged = { item, json }
 }
 
@@ -107,18 +124,41 @@ export class SyncError extends Error {
   }
 }
 
+/** the code is a password: it only leaves the device over https (or stays on it) */
+export function addressProblem(url: string): string | null {
+  let u: URL
+  try {
+    u = new URL(url)
+  } catch {
+    return 'Die Server-Adresse ist ungültig – sie beginnt mit https://.'
+  }
+  const local = /^(localhost|.+\.localhost|127\.\d+\.\d+\.\d+|\[::1\])$/.test(u.hostname)
+  return u.protocol === 'https:' || (u.protocol === 'http:' && local) ? null : 'Die Server-Adresse muss mit https:// beginnen, sonst ginge der Code unverschlüsselt durchs Netz.'
+}
+
+/** One call to the server. The server key only goes along when an upload was refused without it. */
 export async function request(path: string, init: RequestInit = {}, settings = syncSettings.peek()): Promise<Response> {
   const base = settings.url.trim().replace(/\/+$/, '')
   if (!base) throw new SyncError('Keine Server-Adresse eingetragen.')
+  const problem = addressProblem(base)
+  if (problem) throw new SyncError(problem)
   const headers = new Headers(init.headers)
   headers.set('Authorization', `Bearer ${settings.code.trim()}`)
-  if (settings.serverKey.trim()) headers.set('X-Server-Key', settings.serverKey.trim())
+  const key = init.method === 'PUT' ? settings.serverKey.trim() : ''
+  const send = () => fetch(`${base}${path}`, { ...init, headers, cache: 'no-store', signal: AbortSignal.timeout(20_000) })
   let response: Response
   try {
-    response = await fetch(`${base}${path}`, { ...init, headers, cache: 'no-store', signal: AbortSignal.timeout(20_000) })
+    response = await send()
+    if (response.status === 403 && key) {
+      headers.set('X-Server-Key', key)
+      response = await send()
+    }
   } catch (error) {
     throw new SyncError(`Server nicht erreichbar (${error instanceof Error ? error.message : error})`)
   }
+  // the space exists now and opens with its code alone: the key need not stay on the device
+  const stored = syncSettings.peek()
+  if (response.ok && key && stored.url === settings.url && stored.code === settings.code) syncSettings.value = { ...stored, serverKey: '' }
   if (response.ok || response.status === 304) return response
   const body = (await response.json().catch(() => ({}))) as Record<string, unknown>
   throw new SyncError(String(body.error ?? `HTTP ${response.status}`), response.status, body)
@@ -129,6 +169,8 @@ const describe = (error: unknown) => (error instanceof Error ? error.message : S
 /** checks address, code and server; answers with a short report */
 export async function testConnection(settings: SyncSettings): Promise<string> {
   const base = settings.url.trim().replace(/\/+$/, '')
+  const problem = addressProblem(base)
+  if (problem) return problem
   try {
     const health = await fetch(`${base}/health`, { signal: AbortSignal.timeout(10_000) })
     if (!health.ok) return `Server antwortet mit HTTP ${health.status}.`
@@ -156,9 +198,13 @@ export async function listRemote(): Promise<RemoteItem[]> {
  */
 let exchanged: { item: string; json: string } | null = null
 let running = false
+/** a first upload is under way: until it is through, the item is missing on the server */
+let linking = false
 let conflictOpen = false
 
 const itemOf = (p: Project) => p.sync?.item ?? null
+/** another project was opened while the server was asked about this one */
+const movedOn = (item: string) => itemOf(source.peek()) !== item
 
 /** what is exchanged: the project without the map view, which belongs to each device */
 const syncJson = (p: Project) => serializeProject({ ...p, view: undefined as unknown as Project['view'] })
@@ -169,23 +215,57 @@ function slug(name: string) {
   return `${base}-${tail}`
 }
 
+/** uploads the open project as an item the server does not have */
+async function uploadNew(item: string) {
+  const p = source.peek()
+  const json = syncJson(p)
+  setStatus('busy', 'Lädt hoch …')
+  const response = await request(`/v1/items/${item}`, { method: 'PUT', headers: { 'If-Match': '"0"', 'Content-Type': 'application/json' }, body: json })
+  const meta = (await response.json()) as { rev: number; sha256?: string }
+  if (movedOn(item)) record(item, meta.rev, json, meta.sha256)
+  else {
+    setExchanged(item, meta.rev, json, meta.sha256)
+    setStatus('idle', 'Synchronisiert', meta.rev)
+  }
+  remember(item, p.name)
+}
+
 /** uploads the open project as a new item and keeps it in step from now on */
 export async function linkProject() {
+  if (linking) return
   const item = slug(source.peek().name)
-  patchSource({ sync: { item } })
-  const json = syncJson(source.peek())
+  linking = true
   try {
-    const response = await request(`/v1/items/${item}`, { method: 'PUT', headers: { 'If-Match': '"0"', 'Content-Type': 'application/json' }, body: json })
-    const meta = (await response.json()) as { rev: number }
-    setExchanged(item, meta.rev, json)
-    setStatus('idle', 'Synchronisiert', meta.rev)
-    remember(item, source.peek().name)
+    patchSource({ sync: { item } })
+    await uploadNew(item)
     notify('Projekt liegt jetzt auf dem Sync-Server.', 'ok')
   } catch (error) {
-    patchSource({ sync: null })
-    setStatus('error', describe(error))
+    if (!movedOn(item)) {
+      patchSource({ sync: null })
+      setStatus('error', describe(error))
+    }
     notify(`Verknüpfen fehlgeschlagen: ${describe(error)}`, 'error')
+  } finally {
+    linking = false
   }
+}
+
+/** puts a project back that was deleted on the server; only ever on request */
+export async function uploadAgain() {
+  const item = itemOf(source.peek())
+  if (!item || linking) return
+  linking = true
+  try {
+    await uploadNew(item)
+    notify('Projekt liegt wieder auf dem Sync-Server.', 'ok')
+  } catch (error) {
+    if (!movedOn(item)) setStatus('error', describe(error))
+    notify(`Hochladen fehlgeschlagen: ${describe(error)}`, 'error')
+  } finally {
+    linking = false
+  }
+  // refused, because another device was faster: compare with its state
+  if (exchanged?.item !== item) await syncNow()
 }
 
 export function unlinkProject() {
@@ -202,7 +282,7 @@ export async function openRemote(item: string) {
     const next = parseProject(await response.text())
     next.sync = { item }
     // known before the project changes, so the check that follows the switch finds it current
-    setExchanged(item, rev, syncJson(next))
+    setExchanged(item, rev, syncJson(next), shaOf(response))
     await adoptProject(next, null)
     setStatus('idle', 'Synchronisiert', rev)
     remember(item, next.name)
@@ -229,43 +309,92 @@ export async function deleteRemote(item: string, rev: number) {
   delete marks[item]
   writeJson(REVS_KEY, revs)
   writeJson(MARKS_KEY, marks)
+  setSha(item, null)
   forgetRecent(CLOUD_RECENT + item)
   if (source.peek().sync?.item === item) unlinkProject()
   notify('Vom Server gelöscht.', 'ok')
   return true
 }
 
-function setStatus(state: SyncState, text: string, rev?: number) {
-  syncStatus.value = { state, text, rev: rev ?? syncStatus.peek().rev, at: Date.now() }
+export interface OldState {
+  rev: number
+  size: number
+  updated: number
+}
+
+/** the states the server still keeps of an item, newest first; the first one is the current */
+export async function listOldStates(item: string): Promise<OldState[]> {
+  return (await (await request(`/v1/items/${item}/history`)).json()) as OldState[]
+}
+
+/** brings an older state back into the open project: an undo step, uploaded like any other edit */
+export async function openOldState(item: string, rev: number) {
+  try {
+    const text = await (await request(`/v1/items/${item}/history/${rev}`)).text()
+    if (movedOn(item)) return
+    const before = source.peek()
+    const next = parseProject(text)
+    next.sync = { item }
+    next.view = before.view
+    // chosen on purpose: after a restart it must not pass for an old file with nothing new in it
+    unmark(marks, item, syncJson(next))
+    writeJson(MARKS_KEY, marks)
+    commitSource(next)
+    await reloadChangedRasters(before, next)
+    notify(`Stand der Revision ${rev} ist geöffnet.`, 'ok')
+  } catch (error) {
+    notify(`Laden vom Server fehlgeschlagen: ${describe(error)}`, 'error')
+  }
+}
+
+function setStatus(state: SyncState, text: string, rev?: number, missing?: boolean) {
+  syncStatus.value = { state, text, rev: rev ?? syncStatus.peek().rev, at: Date.now(), missing }
+}
+
+/** a state read from the server */
+interface Remote {
+  text: string
+  /** syncJson of it */
+  json: string
+  rev: number
+  sha: string | null
+  updated: number | null
 }
 
 /** takes over the server's state: an undo step, so it can be taken back */
-async function applyRemote(item: string, text: string, rev: number) {
+async function applyRemote(item: string, { text, rev, sha }: Remote) {
   const before = source.peek()
   const next = parseProject(text)
   next.sync = { item }
   // the view is local to each device
   next.view = before.view
   commitSource(next)
-  setExchanged(item, rev, syncJson(source.peek()))
+  setExchanged(item, rev, syncJson(source.peek()), sha)
   setStatus('idle', 'Synchronisiert', rev)
   await reloadChangedRasters(before, next)
 }
 
-async function resolveConflict(item: string, remoteText: string, remoteJson: string, remoteRev: number, updated: number | null) {
+/** `setBack`: the server does not hold what this device exchanged with it, see `pull` */
+async function resolveConflict(item: string, remote: Remote, setBack: boolean) {
   if (conflictOpen) return
   conflictOpen = true
   setStatus('conflict', 'Konflikt mit dem Server-Stand')
-  const when = updated ? new Date(updated).toLocaleString('de-DE', { dateStyle: 'medium', timeStyle: 'short' }) : 'unbekannt'
+  const when = remote.updated ? new Date(remote.updated).toLocaleString('de-DE', { dateStyle: 'medium', timeStyle: 'short' }) : 'unbekannt'
   try {
+    const name = source.peek().name
+    const what = setBack
+      ? `Der Server hat nicht mehr den Stand von „${name}“, der zuletzt abgeglichen wurde, vermutlich nach dem Einspielen einer Sicherung. Dort liegt jetzt Revision ${remote.rev} (${when}), und der Stand hier weicht davon ab.`
+      : `Auf dem Server liegt ein anderer Stand von „${name}“ (Revision ${remote.rev}, ${when}), und der Stand hier weicht davon ab.`
     const takeServer = await confirmDialog(
-      `Auf dem Server liegt ein anderer Stand von „${source.peek().name}“ (Revision ${remoteRev}, ${when}), und der Stand hier weicht davon ab. Welcher Stand soll bleiben? Der andere ist danach über Rückgängig bzw. die Server-Historie noch erreichbar.`,
+      `${what} Welcher Stand soll bleiben? Der Stand von hier ist danach über Rückgängig erreichbar, der vom Server unter „Synchronisierung → Ältere Stände“, solange er dort aufgehoben wird.`,
       { title: 'Synchronisierung', yes: 'Server-Stand übernehmen', no: 'Meinen Stand behalten' },
     )
-    if (takeServer) await applyRemote(item, remoteText, remoteRev)
+    // the answer was about a project that is no longer open
+    if (movedOn(item)) return
+    if (takeServer) await applyRemote(item, remote)
     else {
       // overwrite on purpose, building on exactly the revision just seen
-      setExchanged(item, remoteRev, remoteJson)
+      setExchanged(item, remote.rev, remote.json, remote.sha)
       conflictOpen = false
       await push()
     }
@@ -280,9 +409,9 @@ async function push() {
   const item = itemOf(p)
   if (!item || !configured() || conflictOpen) return
   const json = syncJson(p)
-  if (exchanged?.item === item && exchanged.json === json) return
-  // not compared with the server yet (it did not answer): this may be an older file, so no upload
-  if (exchanged?.item !== item && revs[item] !== undefined) return
+  // not compared with the server yet (it did not answer, or the item is gone there): this may be an
+  // older file or a project deleted on purpose, so no upload
+  if (exchanged?.item !== item || exchanged.json === json) return
   setStatus('busy', 'Lädt hoch …')
   try {
     const response = await request(`/v1/items/${item}`, {
@@ -290,10 +419,15 @@ async function push() {
       headers: { 'If-Match': `"${revs[item] ?? 0}"`, 'Content-Type': 'application/json' },
       body: json,
     })
-    const meta = (await response.json()) as { rev: number }
-    setExchanged(item, meta.rev, json)
+    const meta = (await response.json()) as { rev: number; sha256?: string }
+    if (movedOn(item)) {
+      record(item, meta.rev, json, meta.sha256)
+      return
+    }
+    setExchanged(item, meta.rev, json, meta.sha256)
     setStatus('idle', 'Synchronisiert', meta.rev)
   } catch (error) {
+    if (movedOn(item)) return
     if (error instanceof SyncError && error.status === 409) {
       // someone else was first: fetch theirs and decide
       await pull(true)
@@ -319,30 +453,48 @@ async function pull(force = false) {
   const compared = exchanged?.item === item
   try {
     const response = await request(`/v1/items/${item}`, { headers: known && compared && !force ? { 'If-None-Match': `"${known}"` } : {} })
+    const sha = shaOf(response)
     if (response.status === 304) {
+      if (movedOn(item)) return
+      // the number is the same, the content is not
+      if (sha && shas[item] && sha !== shas[item]) return await pull(true)
+      if (sha && !shas[item]) setSha(item, sha)
       if (syncStatus.peek().state !== 'busy') setStatus('idle', 'Synchronisiert', known)
       return
     }
     const text = await response.text()
+    if (movedOn(item)) return
     const rev = Number(response.headers.get('x-revision') ?? 0)
-    // the server has nothing newer than what this device builds on: local changes simply go up
-    if (compared && known !== undefined && rev <= known) return
     const updated = Number(response.headers.get('x-updated') ?? 0) || null
     const local = syncJson(source.peek())
-    const remote = syncJson({ ...parseProject(text), sync: { item } })
-    if (remote === local) {
-      setExchanged(item, rev, local)
+    const json = syncJson({ ...parseProject(text), sync: { item } })
+    if (json === local) {
+      setExchanged(item, rev, local, sha)
       setStatus('idle', 'Synchronisiert', rev)
+      return
+    }
+    // The server went back behind what this device has seen (an older backup was put in place), or
+    // gave the number out again for something else. Then "unchanged here" says nothing about which
+    // state is newer, so nothing is replaced unasked in either direction.
+    const setBack = known !== undefined && (rev < known || (rev === known && !isLatest(marks, item, json)))
+    if (compared && rev === known && !setBack) {
+      // nothing newer than what this device builds on: local changes simply go up
+      setSha(item, sha)
+      setStatus('idle', 'Änderungen noch nicht hochgeladen', rev)
       return
     }
     // no local change since the last exchange, or a file from an earlier one: simply take the
     // server's state
-    const untouched = exchanged?.item === item ? exchanged.json === local : wasExchanged(marks, item, local)
-    if (untouched) await applyRemote(item, text, rev)
-    else await resolveConflict(item, text, remote, rev, updated)
+    const untouched = !setBack && (exchanged?.item === item ? exchanged.json === local : wasExchanged(marks, item, local))
+    const remote = { text, json, rev, sha, updated }
+    if (untouched) await applyRemote(item, remote)
+    else await resolveConflict(item, remote, setBack)
   } catch (error) {
+    if (movedOn(item)) return
     if (error instanceof SyncError && error.status === 404) {
-      setStatus('error', 'Das Projekt gibt es auf dem Server nicht mehr.')
+      // deleted on purpose, perhaps: it only comes back on request (uploadAgain)
+      exchanged = null
+      setStatus('error', 'Das Projekt gibt es auf dem Server nicht mehr.', undefined, true)
       return
     }
     setStatus(error instanceof SyncError && error.status === 0 ? 'offline' : 'error', describe(error))
@@ -351,11 +503,16 @@ async function pull(force = false) {
 
 /** one sync step at a time: fetch first, then upload what is left */
 export async function syncNow() {
-  if (running) return
+  if (running || linking) return
   running = true
   try {
-    await pull()
-    await push()
+    let item: string | null
+    do {
+      item = itemOf(source.peek())
+      await pull()
+      await push()
+      // another project was opened meanwhile: its turn
+    } while (itemOf(source.peek()) !== item)
   } finally {
     running = false
   }
