@@ -3,7 +3,7 @@
 import { useState } from 'preact/hooks'
 import { BUILTIN_LAYER_PRESETS, layerName, neutralFilter } from '../model/catalog'
 import { newId } from '../model/project'
-import { patchProject, project } from '../model/store'
+import { notify, patchProject, project } from '../model/store'
 import type { Display, Filter, LayerId, LayerPreset } from '../model/types'
 import { platform } from '../platform'
 import { Check, Color, Field, Num, PresetPicker, Range, Section, Select } from './components'
@@ -211,7 +211,13 @@ function Frame() {
               class="small"
               onClick={async () => {
                 const file = await platform.pickFile('Texturbild', [{ name: 'Bild', extensions: ['png', 'jpg', 'jpeg', 'webp'] }])
-                if (file) set({ texture: { ...d.texture, image: file } })
+                if (!file) return
+                try {
+                  await platform.fileUrl(file)
+                  set({ texture: { ...d.texture, image: file } })
+                } catch (error) {
+                  notify(String(error), 'error')
+                }
               }}
             >
               Wählen …

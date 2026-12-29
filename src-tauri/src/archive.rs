@@ -92,6 +92,16 @@ pub struct Opened {
     pub unpacked: Vec<String>,
 }
 
+/// Ids name a folder in the cache: the first digits of the file's hash, "-c" behind them for a
+/// cropped one. They also come from project files and archives, so nothing else is taken for one.
+pub fn is_cache_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub fn check_cache_id(id: &str) -> Result<(), String> {
+    if is_cache_id(id) { Ok(()) } else { Err(format!("Ungültige Kennung: {id}")) }
+}
+
 pub fn is_zip(head: &[u8]) -> bool {
     head.len() >= 4 && &head[0..4] == b"PK\x03\x04"
 }
@@ -210,6 +220,9 @@ fn unpng16(bytes: &[u8], signed: bool) -> Result<Vec<u8>, String> {
 }
 
 pub fn write(options: &SaveOptions, cache_root: &Path, out: &Path, progress: &dyn Fn(&str, f32)) -> Result<SaveReport, String> {
+    for id in [&options.terrain_id, &options.koppen_id, &options.satellite_id].into_iter().flatten().chain(&options.image_ids) {
+        check_cache_id(id)?;
+    }
     let terrain_dir = options.terrain_id.as_ref().map(|id| heightmap::cache_dir(cache_root, id));
     let raw_heights = terrain_dir.as_ref().map(|d| d.join("heights.u16")).filter(|p| p.exists());
     let full_heights = options.heights != "none" && raw_heights.is_some();
@@ -350,10 +363,11 @@ pub fn open(path: &Path, cache_root: &Path, progress: &dyn Fn(&str, f32)) -> Res
         }
     }
     for (index, (kind, id)) in parts.iter().enumerate() {
-        if id.is_empty() || id.contains(['/', '\\', '.']) {
-            return Err(format!("Ungültige Kennung im Archiv: {id}"));
-        }
+        check_cache_id(id)?;
         let dir = cache_root.join(kind).join(id);
+        if !dir.starts_with(cache_root.join(kind)) {
+            return Err(format!("Ungültige Kennung: {id}"));
+        }
         if cached_and_current(&dir, &manifest.stamp) {
             continue;
         }
@@ -556,6 +570,36 @@ mod tests {
         assert!(tile.get_pixel(10, 230)[3] > 245);
         let unpacked: crate::satellite::SatelliteMeta = serde_json::from_str(&fs::read_to_string(dir.join("meta.json")).unwrap()).unwrap();
         assert_eq!(unpacked.tile_ext, "webp");
+    }
+
+    #[test]
+    fn ids_are_plain_names() {
+        for id in ["0123456789abcdef", "0123456789abcdef-c", "a_b"] {
+            assert!(is_cache_id(id), "{id}");
+        }
+        for id in ["", ".", "..", "a.b", "a/b", "a\\b", "D:", "C:x", "a b", "ä", &"a".repeat(65)] {
+            assert!(!is_cache_id(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn an_archive_with_another_kind_of_id_is_refused_and_changes_nothing() {
+        let dir = temp("ids");
+        let path = dir.join("p.veilmap");
+        for id in ["D:", "..", "a:b", ""] {
+            let manifest = serde_json::json!({ "format": "veilmap", "version": 1, "stamp": "s", "createdAt": 0, "terrain": id,
+                "koppen": null, "satellite": null, "fullHeights": false, "quality": 85.0, "lossless": false });
+            let mut zip = ZipWriter::new(fs::File::create(&path).unwrap());
+            zip.start_file(MANIFEST, SimpleFileOptions::default()).unwrap();
+            zip.write_all(manifest.to_string().as_bytes()).unwrap();
+            zip.start_file(PROJECT, SimpleFileOptions::default()).unwrap();
+            zip.write_all(b"{}").unwrap();
+            zip.finish().unwrap();
+            let cache = dir.join("cache");
+            fs::create_dir_all(cache.join("terrain/kept")).unwrap();
+            assert!(open(&path, &cache, &|_, _| {}).unwrap_err().contains("Ungültige Kennung"), "{id}");
+            assert!(cache.join("terrain/kept").is_dir());
+        }
     }
 
     #[test]

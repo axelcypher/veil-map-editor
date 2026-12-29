@@ -550,6 +550,7 @@ pub fn build_cache(
 }
 
 pub fn load_cached(cache_root: &Path, id: &str) -> Result<(TerrainMeta, Heightmap), String> {
+    crate::archive::check_cache_id(id)?;
     let dir = cache_dir(cache_root, id);
     let meta: TerrainMeta = serde_json::from_str(
         &fs::read_to_string(dir.join("meta.json")).map_err(|_| "Kein Cache für dieses Gelände vorhanden.".to_string())?,
